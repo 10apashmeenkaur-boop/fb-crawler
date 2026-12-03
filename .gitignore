@@ -1,5 +1,6 @@
 # crawl output and session state (never commit)
 data/
+demo_data/
 recon/
 .browser-profile/
 cookies
