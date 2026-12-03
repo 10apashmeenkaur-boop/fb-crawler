@@ -1,0 +1,38 @@
+# All tunables live here. Paths are relative to the repo root.
+
+browser:
+  engine: playwright          # playwright | patchright (drop-in, open-source)
+  profile_dir: .browser-profile
+  headless: false             # visible window by default
+  # Installed Google Chrome: real H.264/AAC codecs (reels play), and a genuine
+  # Chrome fingerprint. Set to null to use Playwright's bundled Chromium.
+  channel: chrome
+  locale: en-US
+  timezone: Asia/Kolkata
+  viewport: {width: 1366, height: 768}
+  # null = use the browser binary's own UA. It is already identical across runs, and
+  # a hand-pinned UA that disagrees with the real Chromium version (and its
+  # sec-ch-ua client hints) is itself a fingerprint red flag. Pin a string here
+  # only if you also pin the browser version.
+  user_agent: null
+
+crawl:
+  # Photos tab cut for the deadline; photos inside posts are still captured from the timeline.
+  tabs: [timeline, reels, videos]
+
+pacing:
+  scroll_delay_s: [2, 7]          # random wait between scroll steps
+  long_pause_every: [15, 30]      # scrolls between longer pauses
+  long_pause_s: [20, 60]
+  session_cap_min: 45             # then cool down
+  between_profiles_s: [120, 240]  # 2-4 minute cool-down between profiles
+  max_profiles_per_day: 10
+  stall_scroll_cycles: 5
+  stall_no_response_s: 30
+  stall_max_attempts: 3
+  proactive_reload_every: 400
+
+paths:
+  data_dir: data
+  recon_dir: recon
+  db: data/crawl.sqlite
