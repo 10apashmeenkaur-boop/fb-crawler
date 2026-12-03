@@ -431,6 +431,12 @@ class Crawler:
         if cp.status == "complete":
             self.log(f"[dim]{tab}: already complete ({cp.items_seen} items), skipping[/]")
             return
+        if cp.end_cursor and "REDACTED_VIEWER" in cp.end_cursor:
+            # saved by an older build that scrubbed cursors; Facebook can't page from it.
+            # Start the tab from the top; seen ids keep the count and output de-duplicated.
+            self.log(f"[yellow]{tab}: saved cursor was damaged by scrubbing; restarting this tab from the top "
+                     f"({cp.items_seen} items already seen are skipped)[/]")
+            cp.end_cursor, cp.has_next = None, None
         resuming = bool(cp.end_cursor)
         cp.status, cp.reason = "running", None
         self.store.save_checkpoint(cp)
@@ -529,7 +535,7 @@ class Crawler:
                 continue
             ids = tab_item_ids(c.payloads, tab)
             new_total += self.store.add_seen(key, tab, ids) if ids else 0
-            pi = shallowest_page_info(c.payloads)
+            pi = c.page_info if c.page_info is not None else shallowest_page_info(c.payloads)
             if not pi or not c.friendly_name:
                 continue
             has_cursor_var = isinstance(c.variables, dict) and "cursor" in c.variables

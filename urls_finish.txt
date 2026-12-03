@@ -1,0 +1,5 @@
+﻿# Finish (after the cursor-scrub fix): Alexander resumes from its clean cursor; alexnazarovfilm; then
+# 100046911284829, whose damaged timeline cursor is dropped (tab restarts from the top, seen ids skipped).
+https://www.facebook.com/Alexander.Blake5p/reels/
+https://www.facebook.com/alexnazarovfilm/reels/
+https://www.facebook.com/profile.php?id=100046911284829&sk=reels_tab

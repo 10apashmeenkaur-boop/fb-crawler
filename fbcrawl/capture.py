@@ -213,6 +213,10 @@ class Captured:
     raw_path: Path | None
     tag: str = ""
     ts: float = 0.0
+    # page_info from the UNscrubbed response. Cursors are opaque tokens that Facebook must get
+    # back byte for byte; scrubbing can rewrite text inside them. Kept in memory and in the
+    # local checkpoint DB only (never written to raw/ or packaged).
+    page_info: dict | None = None
 
 
 @dataclass
@@ -259,7 +263,8 @@ class GraphQLCapture:
                         self.on_viewer(viewer)
                 # Raw HTML is never written: it carries CSRF tokens and the account's
                 # own data. Keep only allowlisted, scrubbed embedded results.
-                ssr = self.scrub(profile_ssr_results(extract_script_json(html)))
+                ssr_raw = profile_ssr_results(extract_script_json(html))
+                ssr = self.scrub(ssr_raw)
                 self.documents.append((response.url, ssr))
                 if self.raw_dir and ssr:
                     d = self.raw_dir / (self.tag or "misc")
@@ -269,7 +274,8 @@ class GraphQLCapture:
                         json.dumps({"friendly_name": "SSR", "url": self.scrub.text(response.url), "results": ssr},
                                    ensure_ascii=False), encoding="utf-8")
                 if self.on_document:
-                    r = self.on_document(response.url, [x["result"] for x in ssr])
+                    # unscrubbed: the callback only reads item ids and the cursor, writes nothing
+                    r = self.on_document(response.url, [x["result"] for x in ssr_raw])
                     if asyncio.iscoroutine(r):
                         await r
                 return
@@ -285,7 +291,9 @@ class GraphQLCapture:
         except Exception:
             return  # body gone (navigation, redirect); nothing to keep
 
-        payloads = self.scrub(split_json_stream(text))
+        raw_payloads = split_json_stream(text)
+        page_info = shallowest_page_info(raw_payloads)  # before scrubbing: cursors must stay intact
+        payloads = self.scrub(raw_payloads)
         variables = self.scrub(form["variables"])
         self.seq += 1
         raw_path = None
@@ -318,6 +326,7 @@ class GraphQLCapture:
             raw_path=raw_path,
             tag=self.tag,
             ts=self.last_response_ts,
+            page_info=page_info,
         )
         self.items.append(cap)
         if self.on_payload:
