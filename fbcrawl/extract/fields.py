@@ -56,14 +56,16 @@ IMAGE_URI = ("uri", "url")
 ALT_TEXT = ("accessibility_caption", "alt_text")
 
 # Profile
-PROFILE_PIC = ("profilePicLarge", "profilePicture", "profile_picture", "profilePic320", "profilePic160", "profilePicSmall")
+PROFILE_PIC = ("profilePhoto", "profilePicLarge", "profilePicture", "profile_picture", "profilePic320", "profilePic160", "profilePicSmall")
 COVER = ("cover_photo", "coverPhoto", "cover")
 BIO = ("bio", "profile_intro_card_bio", "intro")
 CATEGORY = ("category_name", "page_category", "category")
 VERIFIED = ("is_verified", "show_verified_badge_on_profile", "is_verified_page")
 USERNAME = ("username", "vanity")
 PAGE_MARKERS = ("delegate_page", "is_additional_profile_plus", "is_business_page", "page_id")
-ABOUT_FIELD = "field_type"               # about sections: {"field_type": "...", "title": {"text": ...}}
+INTRO_FIELD = "profile_field_type"      # header/intro items: {"profile_field_type": "category", "short_title": {"text": "Digital creator"}}
+INTRO_TITLE = ("short_title", "title", "text")
+ABOUT_FIELD = "field_type"              # about sections: {"field_type": "...", "title": {"text": ...}}
 ABOUT_TITLE = ("title", "text_content", "renderer")
 
 # Counts shown in the header, matched in any text string: "1.2K followers"

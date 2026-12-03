@@ -123,15 +123,21 @@ def image_of(v: Any) -> dict | None:
         return {"url": v, "width": None, "height": None}
     if not isinstance(v, dict):
         return None
-    for k in F.IMAGE_URI:
-        u = v.get(k)
-        if isinstance(u, str) and u.startswith("http"):
-            return {"url": u, "width": v.get("width"), "height": v.get("height")}
-    for k in ("image", "photo", *F.PHOTO_IMAGE):
+    u = v.get("uri")
+    if isinstance(u, str) and u.startswith("http"):
+        return {"url": u, "width": v.get("width"), "height": v.get("height")}
+    # nested image variants: take the largest (viewer_image is usually full size)
+    best = None
+    for k in ("photo", *F.PHOTO_IMAGE):
         if isinstance(v.get(k), dict):
             r = image_of(v[k])
-            if r:
-                return r
+            if r and (best is None or (r.get("width") or 0) > (best.get("width") or 0)):
+                best = r
+    if best:
+        return best
+    u = v.get("url")  # only a direct CDN file, never a facebook.com/photo page
+    if isinstance(u, str) and u.startswith("http") and "fbcdn" in u:
+        return {"url": u, "width": v.get("width"), "height": v.get("height")}
     return None
 
 
@@ -509,19 +515,41 @@ def extract_profile(records: list[Record], profile_id: str | None, username: str
             if any(str(o.get("username") or o.get("vanity") or "").lower() == username.lower() for o in cand.occ):
                 g = cand
                 break
-    occ = g.occ if g else []
+    occ = list(g.occ) if g else []
+    # Header sub-objects (e.g. header_top_row.profile_user, which holds the full-size
+    # profilePhoto) carry the profile's id but no __typename.
+    pid_s = g.id if g else (str(profile_id) if profile_id else None)
+    if pid_s:
+        for r in records:
+            if r.tab not in ("timeline", "about"):
+                continue
+            for p in r.payloads:
+                for d, _ in walk_with_parent(p):
+                    if d.get("__typename") is None and str(d.get("id")) == pid_s and d.get("name"):
+                        occ.append(d)
 
     def stop(d: dict) -> bool:
         t = typename(d)
-        return (t in F.PROFILE_TYPES and str(d.get("id")) != (g.id if g else None)) or t in F.STORY_TYPES or t in F.COMMENT_TYPES
+        return (t in F.PROFILE_TYPES and str(d.get("id")) != pid_s) or t in F.STORY_TYPES or t in F.COMMENT_TYPES
 
     dicts = list(bfs(occ, stop)) if occ else []
     name = first(occ, ("name",), lambda v: isinstance(v, str))
     pic = None
-    for k in F.PROFILE_PIC:
-        pic = image_of(first(dicts, [k]))
-        if pic:
-            break
+    # profilePhoto = {"id": <photo id>, "viewer_image": {width, height}} (no URL); the
+    # full-size file is on the Photo object with that id, often in another payload.
+    pp = first(dicts, ["profilePhoto"], lambda v: isinstance(v, dict) and v.get("id"))
+    if pp:
+        photos = group_by_type(records, F.PHOTO_TYPES)
+        if str(pp["id"]) in photos:
+            ph = extract_photo({"__typename": "Photo", "id": pp["id"],
+                                **{k: v for o in photos[str(pp["id"])].occ for k, v in o.items() if k in F.PHOTO_IMAGE}})
+            if ph["url"]:
+                pic = {"url": ph["url"], "width": ph["width"], "height": ph["height"], "photo_id": str(pp["id"])}
+    if not pic:
+        for k in F.PROFILE_PIC:
+            pic = image_of(first(dicts, [k], lambda v: image_of(v) is not None))
+            if pic:
+                break
     cover = None
     cv = first(dicts, F.COVER, lambda v: isinstance(v, dict))
     if cv:
@@ -573,6 +601,26 @@ def extract_profile(records: list[Record], profile_id: str | None, username: str
                         about.append({"field_type": d[F.ABOUT_FIELD], "text": title})
     links = sorted({u for a in about for u in URL_RE.findall(a["text"])} | {a["text"] for a in about if a["field_type"] in ("website", "websites", "external_link") })
 
+    # header intro items ("Digital creator", website, location ...), any tab's SSR
+    intro: dict[str, str] = {}
+    for r in records:
+        if r.friendly_name != "SSR" and r.tab != "about":
+            continue
+        for p in r.payloads:
+            for d, _ in walk_with_parent(p):
+                ft = d.get(F.INTRO_FIELD)
+                if isinstance(ft, str) and ft not in intro:
+                    for k in F.INTRO_TITLE:
+                        t = text_of(d.get(k))
+                        if t:
+                            intro[ft] = t
+                            break
+    if not bio:
+        bio = next((a["text"] for a in about if a["field_type"] == "bio"), None) or intro.get("bio") or intro.get("intro_bio")
+    if not category:
+        category = intro.get("category")
+        is_page = is_page or bool(category)
+
     def c(word):
         v = counts.get(word)
         return (v or {}).get("count"), (v or {}).get("text")
@@ -595,6 +643,7 @@ def extract_profile(records: list[Record], profile_id: str | None, username: str
         "friends": None if is_page else friends, "friends_text": None if is_page else friends_t,
         "profile_photo": pic,
         "cover_photo": cover,
+        "intro_items": intro or None,
         "about": about or None,
         "links": links or None,
     }
@@ -634,6 +683,27 @@ def build(records: list[Record], profile_id: str | None, username: str | None) -
             reels.append(v)
         elif "videos" in g.tabs or "timeline" in g.tabs:
             vids.append(v)
+    # A reel/video and the feed post wrapping it carry complementary fields
+    # (post: caption + reactions/comments/shares; video: views, duration). Cross-fill.
+    by_video = {}
+    for p in posts:
+        for pv in p["videos"]:
+            by_video.setdefault(pv["id"], p)
+    for v in reels + vids:
+        p = by_video.get(v["id"])
+        if not p:
+            continue
+        v["post_id"] = p["id"]
+        if not v.get("caption") and p.get("text"):
+            v["caption"] = p["text"]
+            v["hashtags"] = p.get("hashtags")
+        for k in ("reaction_count", "reaction_count_text", "reactions_breakdown", "comment_count",
+                  "share_count", "share_count_text", "created_unix", "created_time"):
+            if v.get(k) is None and p.get(k) is not None:
+                v[k] = p[k]
+        if p.get("view_count") is None and v.get("view_count") is not None:
+            p["view_count"] = v["view_count"]
+            p["view_count_text"] = v.get("view_count_text")
     reels.sort(key=lambda v: v["created_unix"] or 0, reverse=True)
     vids.sort(key=lambda v: v["created_unix"] or 0, reverse=True)
 

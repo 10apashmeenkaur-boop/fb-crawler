@@ -125,7 +125,8 @@ async def download_profile_media(cfg: dict, store: Store, key: str, log=console.
     async def do_image(client, item_id, kind, url, stem):
         nonlocal ok, failed, skipped
         row = store.media_get(key, item_id, kind)
-        if row and row["status"] == "done" and row["local_path"] and (pdir / row["local_path"]).exists():
+        same_file = row and (row.get("url") or "").split("?")[0] == url.split("?")[0]
+        if row and row["status"] == "done" and same_file and row["local_path"] and (pdir / row["local_path"]).exists():
             skipped += 1
             return
         async with sem:
