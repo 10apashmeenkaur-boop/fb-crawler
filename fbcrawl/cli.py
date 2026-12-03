@@ -34,13 +34,33 @@ def _tabs(tabs: str, cfg) -> list[str]:
     return [t.strip() for t in tabs.split(",") if t.strip()]
 
 
-def _run_crawl(urls: list[str], tabs: list[str], max_posts: int | None, download: bool) -> None:
+def _stop_epoch(stop_at: str | None) -> float | None:
+    """'21:15' -> epoch seconds of the next 21:15 local time."""
+    if not stop_at:
+        return None
+    import datetime as dt
+
+    h, m = (int(x) for x in stop_at.split(":"))
+    now = dt.datetime.now()
+    t = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    if t <= now:
+        t += dt.timedelta(days=1)
+    return t.timestamp()
+
+
+def _run_crawl(urls: list[str], tabs: list[str], max_posts: int | None, download: bool,
+               profile_cap_min: float | None = None, stop_at: str | None = None) -> None:
     from .crawler import Crawler, DailyCapReached, NotLoggedIn
     from .danger import DangerError
 
     cfg = load_config()
     store = _store(cfg)
     crawler = Crawler(cfg, store, log=console.print)
+    crawler.profile_cap_s = profile_cap_min * 60 if profile_cap_min else None
+    crawler.stop_at = _stop_epoch(stop_at)
+    if crawler.stop_at:
+        import time as _t
+        console.print(f"hard stop at {_t.strftime('%Y-%m-%d %H:%M', _t.localtime(crawler.stop_at))}")
     try:
         done = asyncio.run(crawler.run(urls, tabs, max_posts=max_posts, download=download))
         for key in done:
@@ -96,10 +116,13 @@ def crawl_file(
     tabs: str = typer.Option("all"),
     max_posts: int = typer.Option(None),
     no_media: bool = typer.Option(False, "--no-media"),
+    profile_cap_min: float = typer.Option(None, help="Breadth-first: at most N min per profile, then a 2nd pass resumes capped ones"),
+    stop_at: str = typer.Option(None, help="Hard stop at HH:MM local time (checkpoints saved)"),
 ) -> None:
     """Crawl every URL in a file (one per line), one at a time with a cool-down between."""
-    urls = [l.strip() for l in path.read_text(encoding="utf-8").splitlines() if l.strip() and not l.startswith("#")]
-    _run_crawl(urls, _tabs(tabs, load_config()), max_posts, not no_media)
+    lines = [l.strip().lstrip("﻿") for l in path.read_text(encoding="utf-8-sig").splitlines()]
+    urls = [l for l in lines if l and not l.startswith("#")]
+    _run_crawl(urls, _tabs(tabs, load_config()), max_posts, not no_media, profile_cap_min, stop_at)
 
 
 @app.command()
@@ -112,7 +135,7 @@ def resume(profile_key: str, no_media: bool = typer.Option(False, "--no-media"))
         console.print(f"[red]unknown profile_key {profile_key}; see `fbcrawl status`[/]")
         raise typer.Exit(1)
     for cp in store.checkpoints(profile_key):
-        if cp["status"] in ("stalled", "interrupted", "partial", "blocked", "running"):
+        if cp["status"] in ("stalled", "interrupted", "partial", "blocked", "running", "capped"):
             c = store.get_checkpoint(profile_key, cp["tab"])
             c.status = "pending"
             store.save_checkpoint(c)

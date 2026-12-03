@@ -50,6 +50,30 @@ class DailyCapReached(RuntimeError):
     pass
 
 
+class ProfileCapped(RuntimeError):
+    """The per-profile time budget of a breadth-first pass ran out; checkpoint saved, move on."""
+
+
+class HardStop(RuntimeError):
+    """The batch's --stop-at time was reached; checkpoint saved, stop crawling."""
+
+
+class NetworkGiveUp(RuntimeError):
+    """Network errors persisted through every backoff."""
+
+
+NET_ERROR_MARKERS = ("net::err_", "timeout", "timed out", "connection reset", "connection closed",
+                     "connection refused", "forcibly closed", "econnreset", "socket hang up")
+
+
+def is_network_error(e: BaseException) -> bool:
+    """Connection resets/closures and navigation timeouts: transient, treat like a stall."""
+    if isinstance(e, (DangerError, ProfileCapped, HardStop)):
+        return False
+    msg = f"{type(e).__name__}: {e}".lower()
+    return any(m in msg for m in NET_ERROR_MARKERS)
+
+
 @dataclass
 class TabRun:
     """Mutable per-tab loop state (not persisted; the Checkpoint is)."""
@@ -79,6 +103,51 @@ class Crawler:
         self.session_start = time.time()
         self.viewer_id: str | None = store.get_secret("viewer_id")
         self.scrolls_until_pause = _rand(self.p.get("long_pause_every", [15, 30]), integer=True)
+        # breadth-first pass / hard stop / network backoff state
+        self.profile_cap_s: float | None = None   # time budget per profile on the first pass
+        self.stop_at: float | None = None         # epoch seconds; stop everything after this
+        self.profile_deadline: float | None = None
+        self.net_errors = 0
+        self.cooldown_mult = 1.0
+
+    def check_time(self) -> None:
+        now = time.time()
+        if self.stop_at and now >= self.stop_at:
+            raise HardStop(f"hard stop at {time.strftime('%H:%M', time.localtime(self.stop_at))}")
+        if self.profile_deadline and now >= self.profile_deadline:
+            raise ProfileCapped(f"{(self.profile_cap_s or 0) / 60:.0f}-min per-profile cap (breadth-first pass)")
+
+    async def sleep(self, seconds: float) -> None:
+        """asyncio.sleep that never runs past the hard stop."""
+        if self.stop_at:
+            seconds = min(seconds, max(0.0, self.stop_at - time.time()))
+        await asyncio.sleep(seconds)
+        if self.stop_at and time.time() >= self.stop_at:
+            raise HardStop(f"hard stop at {time.strftime('%H:%M', time.localtime(self.stop_at))}")
+
+    async def with_net_retry(self, what: str, fn):
+        """Run fn(); on a network error (reset/closed/goto timeout) back off 2-5 min and retry.
+        Retries resume from the saved cursor because every tab checkpoints after each batch.
+        Gives up (NetworkGiveUp) only after 3 failed backoffs."""
+        backoffs = self.p.get("net_backoff_s", [120, 300])
+        max_backoffs = self.p.get("net_max_backoffs", 3)
+        for attempt in range(max_backoffs + 1):
+            try:
+                return await fn()
+            except Exception as e:
+                if not is_network_error(e):
+                    raise
+                self.net_errors += 1
+                short = str(e).splitlines()[0][:140]
+                if attempt >= max_backoffs:
+                    raise NetworkGiveUp(f"{what}: network errors after {max_backoffs} backoffs ({short})") from e
+                if self.net_errors >= 2 and self.cooldown_mult < 2:
+                    self.cooldown_mult = 2.0
+                    self.log("[yellow]repeated network drops: Facebook may be rate-limiting this IP; doubling cool-downs[/]")
+                wait = _rand(backoffs)
+                self.log(f"[yellow]{what}: network error, treated as a stall ({short}); "
+                         f"backoff {attempt + 1}/{max_backoffs}: {wait / 60:.1f} min, then resume from the saved cursor[/]")
+                await self.sleep(wait)
 
     # ------------------------------------------------------------------ #
     # Top level
@@ -98,36 +167,66 @@ class Crawler:
                 self.viewer_id = next((c["value"] for c in cookies if c["name"] == "c_user"), None)
                 if self.viewer_id:
                     self.store.set_secret("viewer_id", self.viewer_id)  # local DB only; used to verify scrubbing
-                for i, url in enumerate(urls):
-                    cap_day = self.p.get("max_profiles_per_day", 10)
-                    if self.store.daily_count() >= cap_day:
-                        raise DailyCapReached(f"daily cap of {cap_day} profiles reached; continue tomorrow")
-                    try:
-                        key = await self.crawl_profile(page, url, tabs, max_posts)
-                    except (DangerError, NotLoggedIn, asyncio.CancelledError, KeyboardInterrupt):
-                        raise  # security wall / Ctrl+C: stop everything
-                    except Exception as e:  # one bad profile must not sink the batch
-                        self.log(f"[red]{url}: failed ({type(e).__name__}: {e}); continuing with the next profile[/]")
-                        if i < len(urls) - 1:
-                            await asyncio.sleep(_rand(self.p.get("between_profiles_s", [120, 240])))
-                        continue
-                    done.append(key)
-                    self.store.bump_daily()
-                    if download:
-                        # Media comes from Facebook's file servers over plain HTTP, outside the
-                        # browser, right after capture (signed URLs expire). It runs alongside
-                        # the cool-down / next profile.
-                        media_tasks.append(asyncio.create_task(
-                            download_profile_media(self.cfg, self.store, key, log=self.log)))
-                    if i < len(urls) - 1:
-                        gap = _rand(self.p.get("between_profiles_s", [120, 240]))
-                        self.log(f"[cyan]cool-down {gap / 60:.1f} min before next profile[/]")
-                        await asyncio.sleep(gap)
+                capped: list[str] = []      # urls to revisit on the second pass
+                try:
+                    if self.profile_cap_s:
+                        self.log(f"[bold]pass 1 (breadth-first): at most {self.profile_cap_s / 60:.0f} min per profile[/]")
+                    for i, url in enumerate(urls):
+                        key = await self._one_profile(page, url, tabs, max_posts, download, media_tasks,
+                                                      done, last=i == len(urls) - 1, count_daily=True)
+                        if key and (self.store.get_profile(key) or {}).get("status") == "capped":
+                            capped.append(self.store.get_profile(key)["base_url"])
+                    if capped:
+                        self.profile_cap_s = None
+                        self.log(f"[bold]pass 2: resuming {len(capped)} capped profile(s) from their saved cursors[/]")
+                        await self.sleep(_rand(self.p.get("between_profiles_s", [120, 240])) * self.cooldown_mult)
+                        for i, url in enumerate(capped):
+                            await self._one_profile(page, url, tabs, max_posts, download, media_tasks,
+                                                    done, last=i == len(capped) - 1, count_daily=False)
+                except HardStop as e:
+                    self.log(f"[bold cyan]{e}: stopping the batch; checkpoints are saved, "
+                             "`fbcrawl resume <key>` continues any unfinished tab[/]")
         finally:
             if media_tasks:
                 self.log("waiting for media downloads to finish...")
                 await asyncio.gather(*media_tasks, return_exceptions=True)
         return done
+
+    async def _one_profile(self, page, url, tabs, max_posts, download, media_tasks, done,
+                           last: bool, count_daily: bool) -> str | None:
+        from .media import download_profile_media
+
+        self.check_time()
+        cap_day = self.p.get("max_profiles_per_day", 10)
+        if count_daily and self.store.daily_count() >= cap_day:
+            raise DailyCapReached(f"daily cap of {cap_day} profiles reached; continue tomorrow")
+        between = self.p.get("between_profiles_s", [120, 240])
+        try:
+            key = await self.crawl_profile(page, url, tabs, max_posts)
+        except (DangerError, NotLoggedIn, HardStop, asyncio.CancelledError, KeyboardInterrupt):
+            raise  # security wall / Ctrl+C / hard stop: stop everything
+        except Exception as e:  # one bad profile must not sink the batch
+            self.log(f"[red]{url}: failed ({type(e).__name__}: {e}); continuing with the next profile[/]")
+            if not last:
+                await self.sleep(_rand(between) * self.cooldown_mult)
+            return None
+        if key not in done:
+            done.append(key)
+        if count_daily:
+            self.store.bump_daily()
+        capped = (self.store.get_profile(key) or {}).get("status") == "capped"
+        if download and not capped:  # capped profiles download after their second pass
+            # Media comes from Facebook's file servers over plain HTTP, outside the
+            # browser, right after capture (signed URLs expire). It runs alongside
+            # the cool-down / next profile.
+            media_tasks.append(asyncio.create_task(
+                download_profile_media(self.cfg, self.store, key, log=self.log)))
+        if not last:
+            gap = _rand(between) * self.cooldown_mult
+            self.log(f"[cyan]cool-down {gap / 60:.1f} min before next profile"
+                     + (" (doubled after network drops)" if self.cooldown_mult > 1 else "") + "[/]")
+            await self.sleep(gap)
+        return key
 
     # ------------------------------------------------------------------ #
     # Profile
@@ -206,7 +305,14 @@ class Crawler:
         return html_box.get("html") or await page.content()
 
     async def crawl_profile(self, page, url: str, tabs: list[str], max_posts: int | None) -> str:
-        pid, uname = await self.resolve(page, url)
+        self.profile_deadline = time.time() + self.profile_cap_s if self.profile_cap_s else None
+        try:
+            return await self._crawl_profile(page, url, tabs, max_posts)
+        finally:
+            self.profile_deadline = None
+
+    async def _crawl_profile(self, page, url: str, tabs: list[str], max_posts: int | None) -> str:
+        pid, uname = await self.with_net_retry(f"resolve {url}", lambda: self.resolve(page, url))
         key = pid or (uname or "").lower()
         if not key:
             raise RuntimeError(f"could not resolve a profile from {url}")
@@ -223,14 +329,28 @@ class Crawler:
         cap.on_viewer = lambda v: self.store.set_secret("viewer_names", sorted(set(v["names"]) | set(self.store.get_secret("viewer_names") or [])))
         cap.attach(page)
         try:
-            await self.crawl_about(page, cap, key, base)
+            await self.with_net_retry("about", lambda: self.crawl_about(page, cap, key, base))
             for tab in tabs:
-                await self.crawl_tab(page, cap, key, base, tab, max_posts)
+                await self.with_net_retry(tab, lambda tab=tab: self.crawl_tab(page, cap, key, base, tab, max_posts))
                 await self.maybe_session_cooldown()
             await cap.drain()
             statuses = {c["tab"]: c["status"] for c in self.store.checkpoints(key)}
             overall = "complete" if all(s == "complete" for t, s in statuses.items()) else "incomplete"
             self.store.upsert_profile(key, status=overall, finished_at=time.time())
+        except ProfileCapped:
+            # breadth-first: keep what we have, come back on the second pass
+            await cap.drain()
+            self.store.upsert_profile(key, status="capped")
+        except HardStop:
+            await cap.drain()
+            self.store.upsert_profile(key, status="interrupted")
+            self._safe_outputs(pdir, key, pid, uname)
+            raise
+        except NetworkGiveUp:
+            await cap.drain()
+            self.store.upsert_profile(key, status="failed")
+            self._safe_outputs(pdir, key, pid, uname)
+            raise
         except (asyncio.CancelledError, KeyboardInterrupt):
             await cap.drain()
             self.store.upsert_profile(key, status="interrupted")
@@ -246,6 +366,17 @@ class Crawler:
         data = write_outputs(pdir, self.store, key, pid, uname)
         self.log(f"[green]{key}: {len(data['posts'])} posts, {len(data['reels'])} reels, {len(data['videos'])} videos[/]")
         return key
+
+    def _safe_outputs(self, pdir: Path, key: str, pid, uname) -> None:
+        """Write whatever was captured so far; never let this mask the original error."""
+        try:
+            write_outputs(pdir, self.store, key, pid, uname)
+        except Exception as e:  # e.g. nothing captured yet
+            self.log(f"[dim]{key}: outputs not written ({type(e).__name__}: {e})[/]")
+            try:
+                write_report(pdir, self.store, key)
+            except Exception:
+                pass
 
     async def crawl_about(self, page, cap: GraphQLCapture, key: str, base: str) -> None:
         cp = self.store.get_checkpoint(key, "about")
@@ -331,6 +462,14 @@ class Crawler:
             cp.status, cp.reason = "interrupted", "Ctrl+C"
             self.store.save_checkpoint(cp)
             self.log(f"[yellow]{tab}: interrupted; checkpoint saved at cursor {(cp.end_cursor or '')[:20]}...[/]")
+            raise
+        except (ProfileCapped, HardStop) as e:
+            await cap.drain()
+            self.process(cap, cp, run, key, tab)
+            cp.status = "capped" if isinstance(e, ProfileCapped) else "interrupted"
+            cp.reason = str(e)
+            self.store.save_checkpoint(cp)
+            self.log(f"[cyan]{tab}: {e}; checkpoint saved at {cp.items_seen} items, cursor {(cp.end_cursor or '-')[:20]}...[/]")
             raise
         except DangerError as e:
             cp.status, cp.reason = "blocked", str(e)
@@ -418,6 +557,7 @@ class Crawler:
         last_progress_t = loop.time()
 
         while True:
+            self.check_time()  # per-profile cap / hard stop
             await self.human_scroll(page)
             await asyncio.sleep(_rand(p.get("scroll_delay_s", [2, 7])))
             await cap.drain()

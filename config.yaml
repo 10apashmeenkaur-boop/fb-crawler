@@ -31,6 +31,8 @@ pacing:
   stall_no_response_s: 30
   stall_max_attempts: 3
   proactive_reload_every: 400
+  net_backoff_s: [120, 300]       # network error (reset/closed/goto timeout) = stall: back off 2-5 min, resume from cursor
+  net_max_backoffs: 3             # mark the profile failed only after 3 failed backoffs; repeated drops double cool-downs
 
 paths:
   data_dir: data
