@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, parse_qsl, urlencode
 
 XSSI_PREFIX = "for (;;);"
 _decoder = json.JSONDecoder()
@@ -139,6 +139,56 @@ def find_page_infos(obj: Any) -> list[dict]:
     return found
 
 
+def shallowest_page_info(payloads: list) -> dict | None:
+    """The page_info of the main connection in a response.
+
+    Nested connections (comments, reactors) have page_infos too, deeper down.
+    The feed's own page_info is the shallowest one; in streamed responses it
+    arrives as its own deferred chunk at depth 2 ({"label":..., "data": {"page_info": ...}}).
+    """
+    best, best_depth = None, 10**9
+    for p in payloads:
+        stack = [(p, 0)]
+        while stack:
+            cur, depth = stack.pop()
+            if isinstance(cur, dict):
+                pi = cur.get("page_info")
+                if isinstance(pi, dict) and ("end_cursor" in pi or "has_next_page" in pi) and depth < best_depth:
+                    best, best_depth = pi, depth
+                for v in cur.values():
+                    if isinstance(v, (dict, list)):
+                        stack.append((v, depth + 1))
+            elif isinstance(cur, list):
+                for v in cur:
+                    if isinstance(v, (dict, list)):
+                        stack.append((v, depth + 1))
+    return best
+
+
+def rewrite_cursor(post_data: str, new_cursor: str, key: str = "cursor") -> str | None:
+    """Return post_data with variables[key] replaced by new_cursor.
+
+    Used on resume: the page's own first pagination request is sent with the
+    cursor we saved, so Facebook returns the page after where we stopped.
+    Returns None if the request has no such variable (leave it untouched).
+    """
+    pairs = parse_qsl(post_data, keep_blank_values=True)
+    out, changed = [], False
+    for k, v in pairs:
+        if k == "variables":
+            try:
+                variables = json.loads(v)
+            except json.JSONDecodeError:
+                return None
+            if not isinstance(variables, dict) or key not in variables:
+                return None
+            variables[key] = new_cursor
+            v = json.dumps(variables, separators=(",", ":"))
+            changed = True
+        out.append((k, v))
+    return urlencode(out) if changed else None
+
+
 def safe_name(s: str | None, maxlen: int = 80) -> str:
     s = s or "unknown"
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", s)[:maxlen]
@@ -172,6 +222,7 @@ class GraphQLCapture:
     """
     raw_dir: Path | None = None
     on_payload: Callable[[Captured], Any] | None = None
+    on_document: Callable[[str, str], Any] | None = None
     tag: str = ""
     seq: int = 0
     items: list[Captured] = field(default_factory=list)
@@ -200,7 +251,12 @@ class GraphQLCapture:
                 if self.raw_dir:
                     d = self.raw_dir / (self.tag or "misc")
                     d.mkdir(parents=True, exist_ok=True)
-                    (d / f"document_{len(self.documents):02d}.html").write_text(html, encoding="utf-8")
+                    self.seq += 1
+                    (d / f"{self.seq:04d}_document.html").write_text(html, encoding="utf-8")
+                if self.on_document:
+                    r = self.on_document(response.url, html)
+                    if asyncio.iscoroutine(r):
+                        await r
                 return
             if req.method != "POST" or "/api/graphql/" not in response.url:
                 return
