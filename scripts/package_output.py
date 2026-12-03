@@ -48,11 +48,16 @@ def load_secrets(db: Path) -> tuple[list[str], list[str]]:
     return ([str(vid)] if vid else []), [n for n in names if n and len(n) >= 3]
 
 
-def select_files(data: Path, no_raw: bool, no_videos: bool) -> list[Path]:
+VIDEO_SUFFIXES = {".mp4", ".webm", ".mkv", ".mov", ".m4a"}
+
+
+def select_files(data: Path, no_raw: bool, no_videos: bool, metadata_only: bool = False) -> list[Path]:
     out = []
     for f in sorted(data.rglob("*")):
         if not f.is_file() or f.suffix.lower() in EXCLUDE_SUFFIXES:
             continue
+        if metadata_only and f.suffix.lower() in VIDEO_SUFFIXES:
+            continue  # keep the .info.json next to each video, drop the video file
         parts = f.relative_to(data).parts
         if no_raw and "raw" in parts:
             continue
@@ -123,7 +128,7 @@ def per_profile(args) -> int:
             print(f"{key}: no folder in {data}, skipped", file=sys.stderr)
             failed += 1
             continue
-        files = select_files(pdir, args.no_raw, args.no_videos)
+        files = select_files(pdir, args.no_raw, args.no_videos, args.metadata_only)
         problems = privacy_check(files, ids, names)
         if problems:
             print(f"{key}: PRIVACY CHECK FAILED in {len(problems)} file(s); not zipped", file=sys.stderr)
@@ -152,7 +157,11 @@ def main() -> int:
     ap.add_argument("--per-profile", action="store_true",
                     help="one zip per profile (dist/profiles/fb-crawl-<key>-<name>.zip), privacy check on each")
     ap.add_argument("--profiles", default=None, help="with --per-profile: comma list of profile keys (default: all)")
+    ap.add_argument("--metadata-only", action="store_true",
+                    help="JSON + images (thumbnails, photos) + video .info.json; no video files, no raw/")
     args = ap.parse_args()
+    if args.metadata_only:
+        args.no_raw = True
     if args.per_profile:
         return per_profile(args)
 
@@ -165,7 +174,7 @@ def main() -> int:
         print("refusing: the crawling account's id is unknown (run a crawl or scripts/scrub_raw.py first), "
               "so the privacy check cannot be done", file=sys.stderr)
         return 2
-    files = select_files(data, args.no_raw, args.no_videos)
+    files = select_files(data, args.no_raw, args.no_videos, args.metadata_only)
     problems = privacy_check(files, ids, names)
     if problems:
         print(f"PRIVACY CHECK FAILED in {len(problems)} file(s); nothing was zipped. Run scripts/scrub_raw.py.", file=sys.stderr)

@@ -205,9 +205,14 @@ creator profiles, the Videos tab lists the same clips as the Reels tab, so every
 also a reel (`duplicate_of_reel`).
 <!-- RESULTS:END -->
 
-The crawled data (JSON plus media) is here, as one zip per profile built with
-`python scripts/package_output.py --per-profile`, each privacy-checked:
-**Google Drive: _link to be added_**.
+The crawled data is here: **Google Drive: _link to be added_**. Every zip passed the
+privacy check.
+- `fb-crawl-metadata-all.zip` (29 MB) holds all 8 profiles' JSON outputs, thumbnails, post
+  images, profile and cover photos, and each video's yt-dlp `.info.json`. It has no video
+  files and no raw dumps. It's built with
+  `python scripts/package_output.py --metadata-only --out dist/fb-crawl-metadata-all.zip`.
+- `fb-crawl-<key>[-<name>].zip` is one per profile, with everything including videos and the
+  scrubbed raw dumps. They're built with `python scripts/package_output.py --per-profile`.
 
 ### What happened during the crawl (3 Dec 2026)
 - **16:20–17:00:** profiles 1–2 finished with 0 stalls.
@@ -230,6 +235,17 @@ The crawled data (JSON plus media) is here, as one zip per profile built with
 - **21:15:** the follow-up batch found that the Facebook session had ended (no `c_user`
   cookie). The crawler refuses to run without a session and never logs in by itself, so it
   stopped there. Profile 6 had no turn left.
+- **22:30, a bug found while resuming profile 7:** the privacy scrubber ran before the
+  pagination cursor was read. Profile 7's cursor happened to contain text the scrubber
+  matched, so the saved cursor was altered and Facebook returned nothing after it.
+  - **Fix (`70f7041`):** cursors are read from the response before scrubbing. They live only
+    in the local SQLite database, which is never packaged. The dumps on disk are still
+    scrubbed.
+  - A cursor already damaged is detected. That tab restarts from the top, and seen ids skip
+    the posts already captured.
+  - The other 16 saved cursors were not affected.
+- **After submission:** the crawl continues for profiles 4, 6 and 7. This table and the
+  zips will be updated when it finishes.
 
 ---
 
