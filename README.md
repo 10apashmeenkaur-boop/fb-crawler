@@ -205,7 +205,7 @@ creator profiles, the Videos tab lists the same clips as the Reels tab, so every
 also a reel (`duplicate_of_reel`).
 <!-- RESULTS:END -->
 
-The crawled data is here: **Google Drive: _link to be added_**. Every zip passed the
+The crawled data is here: **[Google Drive folder](https://drive.google.com/drive/folders/1ko1IwqdU0FwZcpNhbpKBXbzi3PEiLjK6?usp=drive_link)**. Every zip passed the
 privacy check.
 - `fb-crawl-metadata-all.zip` (29 MB) holds all 8 profiles' JSON outputs, thumbnails, post
   images, profile and cover photos, and each video's yt-dlp `.info.json`. It has no video
