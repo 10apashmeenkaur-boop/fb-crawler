@@ -97,7 +97,15 @@ class Crawler:
                     cap_day = self.p.get("max_profiles_per_day", 10)
                     if self.store.daily_count() >= cap_day:
                         raise DailyCapReached(f"daily cap of {cap_day} profiles reached; continue tomorrow")
-                    key = await self.crawl_profile(page, url, tabs, max_posts)
+                    try:
+                        key = await self.crawl_profile(page, url, tabs, max_posts)
+                    except (DangerError, NotLoggedIn, asyncio.CancelledError, KeyboardInterrupt):
+                        raise  # security wall / Ctrl+C: stop everything
+                    except Exception as e:  # one bad profile must not sink the batch
+                        self.log(f"[red]{url}: failed ({type(e).__name__}: {e}); continuing with the next profile[/]")
+                        if i < len(urls) - 1:
+                            await asyncio.sleep(_rand(self.p.get("between_profiles_s", [120, 240])))
+                        continue
                     done.append(key)
                     self.store.bump_daily()
                     if download:
@@ -237,13 +245,14 @@ class Crawler:
             return
         cap.tag = "about"
         for sec in ABOUT_SECTIONS:
-            url = tab_url(base, sec) if sec != "about" else tab_url(base, "about")
-            self.log(f"about: {sec}")
+            # About data is all embedded in the page HTML. No scrolling: scrolling
+            # only triggers extra app-section feeds (e.g. a reels shelf) we get
+            # from the Reels tab anyway, so it would just add requests.
+            url = tab_url(base, sec)
+            self.log(f"about: {sec} (embedded data only)")
             await page.goto(url, wait_until="domcontentloaded")
-            await asyncio.sleep(_rand([3, 6]))
+            await asyncio.sleep(_rand([3, 6]))  # still dwell like a reader
             await assert_safe(page)
-            await self.human_scroll(page, steps=random.randint(1, 3))
-            await asyncio.sleep(_rand([2, 4]))
         await cap.drain()
         cp.status, cp.items_seen = "complete", 1
         self.store.save_checkpoint(cp)
