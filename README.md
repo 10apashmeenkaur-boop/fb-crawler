@@ -21,6 +21,11 @@ It is our own code: Playwright drives a real Chrome, the crawler captures Facebo
 GraphQL JSON, and extraction works by `__typename`. There are no paid APIs and no
 ready-made Facebook scrapers. yt-dlp is used only to download video files.
 
+**Links:**
+- **Demo walkthrough (video):** https://www.loom.com/share/ca95f446dc6b41dfb894b8af7e7f25b2
+- **Crawled data (Google Drive):** https://drive.google.com/drive/folders/1ko1IwqdU0FwZcpNhbpKBXbzi3PEiLjK6?usp=drive_link
+- **Code:** https://github.com/10apashmeenkaur-boop/fb-crawler
+
 ---
 
 ## Contents
