@@ -32,6 +32,9 @@ CREATE TABLE IF NOT EXISTS media (
     PRIMARY KEY (profile_key, item_id, kind)
 );
 CREATE TABLE IF NOT EXISTS daily (day TEXT PRIMARY KEY, profiles INTEGER);
+-- local-only facts about the crawling account, used to verify nothing of it is
+-- written to data/ (package_output refuses to zip if it finds them)
+CREATE TABLE IF NOT EXISTS local_secrets (k TEXT PRIMARY KEY, v TEXT);
 """
 
 
@@ -143,6 +146,17 @@ class Store:
     def media_stats(self, key: str) -> dict:
         rows = self.db.execute("SELECT kind, status, COUNT(*) n, COALESCE(SUM(bytes),0) b FROM media WHERE profile_key=? GROUP BY kind, status", (key,))
         return {f"{r['kind']}:{r['status']}": {"files": r["n"], "bytes": r["b"]} for r in rows}
+
+    # local secrets ----------------------------------------------------------
+    def set_secret(self, k: str, v) -> None:
+        import json
+        self.db.execute("INSERT OR REPLACE INTO local_secrets VALUES (?,?)", (k, json.dumps(v)))
+        self.db.commit()
+
+    def get_secret(self, k: str):
+        import json
+        r = self.db.execute("SELECT v FROM local_secrets WHERE k=?", (k,)).fetchone()
+        return json.loads(r[0]) if r else None
 
     # daily cap ------------------------------------------------------------
     def bump_daily(self) -> int:

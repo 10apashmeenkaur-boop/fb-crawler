@@ -38,11 +38,11 @@ def load_records(profile_dir: Path) -> list[Record]:
         ref = f.relative_to(profile_dir).as_posix()
         try:
             if f.suffix == ".html":
-                html = f.read_text(encoding="utf-8")
-                results = [r for b in extract_script_json(html) for r in iter_bbox_results(b)]
-                out.append(Record(ref, tab, "SSR", results))
+                continue  # legacy raw HTML is not read (and is removed by scripts/scrub_raw.py)
+            d = json.loads(f.read_text(encoding="utf-8"))
+            if d.get("friendly_name") == "SSR":
+                out.append(Record(ref, tab, "SSR", [x["result"] for x in d.get("results") or []]))
             else:
-                d = json.loads(f.read_text(encoding="utf-8"))
                 out.append(Record(ref, tab, d.get("friendly_name"), d.get("payloads") or []))
         except (OSError, json.JSONDecodeError):
             continue
@@ -141,7 +141,12 @@ def write_report(profile_dir: Path, store: Store, profile_key: str, data: dict |
             "posts": len(data["posts"]) if data else None,
             "reels": len(data["reels"]) if data else None,
             "videos": len(data["videos"]) if data else None,
+            "videos_also_in_reels": sum(1 for v in data["videos"] if v.get("duplicate_of_reel")) if data else None,
+            "unique_videos_and_reels": len({v["id"] for v in data["videos"] + data["reels"]}) if data else None,
         },
+        "notes": (["Videos tab items that are also reels are kept in videos.json with "
+                   "duplicate_of_reel=<reel id>; count each id once."]
+                  if data and any(v.get("duplicate_of_reel") for v in data["videos"]) else []),
         "tabs": tabs,
         "media": store.media_stats(profile_key),
         "duration_s": round(finished - started, 1) if started else None,

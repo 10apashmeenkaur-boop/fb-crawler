@@ -144,16 +144,12 @@ async def main(profile_url: str, scrolls: int = 6) -> int:
                 break
 
             # Embedded JSON from the first HTML load of this tab
-            docs = [h for (u, h) in cap.documents]
-            if docs:
-                html = docs[-1]
-                blocks = extract_script_json(html)
-                results = [r for b in blocks for r in iter_bbox_results(b)]
-                (recon_dir / tab / "embedded_results.json").write_text(
-                    json.dumps(results, ensure_ascii=False), encoding="utf-8"
-                )
+            # cap.documents holds only allowlisted, scrubbed embedded results (never raw HTML)
+            if cap.documents:
+                ssr = cap.documents[-1][1]
+                results = [x["result"] for x in ssr]
                 embedded[tab] = {
-                    "script_json_blocks": len(blocks),
+                    "preloaded_queries": [x["query"] for x in ssr],
                     "bbox_results": len(results),
                     **summarize_payloads(results),
                 }
@@ -188,8 +184,7 @@ async def main(profile_url: str, scrolls: int = 6) -> int:
             if tab in embedded:
                 e = embedded[tab]
                 console.print(
-                    f"embedded: {e['script_json_blocks']} script-json blocks, "
-                    f"{e['bbox_results']} __bbox.result payloads; typenames {list(e['typenames'])[:8]}"
+                    f"embedded: {e['preloaded_queries']}; typenames {list(e['typenames'])[:8]}"
                 )
             await asyncio.sleep(random.uniform(3, 6))
 

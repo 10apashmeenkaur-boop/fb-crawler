@@ -15,8 +15,8 @@ STORY = {
                                      "comet_sections": {"metadata": [{"story": {"creation_time": 1700000000}}]}}},
         "feedback": {"story": {"story_ufi_container": {"story": {"feedback_context": {"feedback_target_with_context": {
             "comet_ufi_summary_and_actions_renderer": {"feedback": {
-                "reaction_count": {"count": 1234}, "i18n_reaction_count": "1.2K",
-                "top_reactions": {"edges": [{"reaction_count": 1000, "node": {"localized_name": "Like"}},
+                "reaction_count": {"count": 1234},
+                "top_reactions": {"edges": [{"reaction_count": 1000, "i18n_reaction_count": "1K", "node": {"localized_name": "Like"}},
                                             {"reaction_count": 234, "node": {"localized_name": "Love"}}]},
                 "share_count": {"count": 5},
                 "comment_rendering_instance": {"comments": {"total_count": 42}},
@@ -64,7 +64,10 @@ def test_build_from_records():
     assert post["text"].startswith("Hello") and post["hashtags"] == ["world"]
     assert post["mentions"][0]["id"] == "77"
     assert post["reaction_count"] == 1234 and post["comment_count"] == 42 and post["share_count"] == 5
-    assert post["reactions_breakdown"] == [{"type": "Like", "count": 1000}, {"type": "Love", "count": 234}]
+    assert post["reactions_breakdown"] == [{"type": "Like", "count": 1000, "text": "1K"},
+                                           {"type": "Love", "count": 234, "text": None}]
+    # the Like edge's "1K" must not be reported as the total's display text
+    assert post["reaction_count_text"] is None
     assert post["photos"][0]["url"].endswith("x_big.jpg") and post["photos"][0]["alt_text"] == "a cat"
     assert post["type"] == "photo" and post["raw_ref"] == "raw/timeline/0002_Q.json"
 

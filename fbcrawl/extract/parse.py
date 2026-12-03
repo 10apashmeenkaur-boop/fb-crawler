@@ -223,15 +223,26 @@ def _video_stop(root_id: str) -> Callable[[dict], bool]:
 
 def engagement(dicts: list[dict]) -> dict:
     reaction = None
+    reaction_holder: dict | None = None
     for d in dicts:
         for k in F.REACTION_COUNT:
             if k in d:
                 reaction = count_of(d[k])
                 if reaction is not None:
+                    reaction_holder = d
                     break
         if reaction is not None:
             break
-    reaction_text = first(dicts, [F.I18N_REACTION_COUNT], lambda v: isinstance(v, str))
+    # Total-reactions display text only from the object that holds the total.
+    # (i18n_reaction_count also exists on each top_reactions edge, e.g. "22K"
+    # for Like; that is the per-type text, not the total.)
+    reaction_text = None
+    if reaction_holder is not None:
+        t = reaction_holder.get(F.I18N_REACTION_COUNT)
+        reaction_text = t if isinstance(t, str) else None
+        if reaction_text is None and isinstance(reaction_holder.get("reaction_count"), dict):
+            t = reaction_holder["reaction_count"].get("count_reduced") or reaction_holder["reaction_count"].get("i18n_count")
+            reaction_text = t if isinstance(t, str) else None
 
     comments = None
     for d in dicts:
@@ -288,7 +299,9 @@ def engagement(dicts: list[dict]) -> dict:
                 continue
             node = e.get("node") or {}
             name = first([node], F.REACTION_NAME, lambda v: isinstance(v, str))
-            breakdown.append({"type": name, "count": count_of(e.get("reaction_count"))})
+            txt = e.get(F.I18N_REACTION_COUNT)
+            breakdown.append({"type": name, "count": count_of(e.get("reaction_count")),
+                              "text": txt if isinstance(txt, str) else None})
 
     return {
         "reaction_count": reaction,
@@ -681,7 +694,7 @@ def build(records: list[Record], profile_id: str | None, username: str | None) -
             continue
         if v["type"] == "reel":
             reels.append(v)
-        elif "videos" in g.tabs or "timeline" in g.tabs:
+        if "videos" in g.tabs or (v["type"] != "reel" and "timeline" in g.tabs):
             vids.append(v)
     # A reel/video and the feed post wrapping it carry complementary fields
     # (post: caption + reactions/comments/shares; video: views, duration). Cross-fill.
@@ -706,6 +719,10 @@ def build(records: list[Record], profile_id: str | None, username: str | None) -
             p["view_count_text"] = v.get("view_count_text")
     reels.sort(key=lambda v: v["created_unix"] or 0, reverse=True)
     vids.sort(key=lambda v: v["created_unix"] or 0, reverse=True)
+    # The Videos tab can list the same items as the Reels tab. Keep them in
+    # videos.json (it reflects that tab) but mark them, so nobody double-counts.
+    reel_ids = {r["id"] for r in reels}
+    vids = [dict(v, duplicate_of_reel=v["id"] if v["id"] in reel_ids else None) for v in vids]
 
     return {
         "profile": extract_profile(records, profile_id, username),

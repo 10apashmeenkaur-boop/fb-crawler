@@ -77,6 +77,7 @@ class Crawler:
         self.log = log
         self.data_dir = resolve_path(cfg["paths"]["data_dir"])
         self.session_start = time.time()
+        self.viewer_id: str | None = store.get_secret("viewer_id")
         self.scrolls_until_pause = _rand(self.p.get("long_pause_every", [15, 30]), integer=True)
 
     # ------------------------------------------------------------------ #
@@ -93,6 +94,10 @@ class Crawler:
                 page = ctx.pages[0] if ctx.pages else await ctx.new_page()
                 if not await is_logged_in(ctx):
                     raise NotLoggedIn("No Facebook session in the browser profile. Run `fbcrawl login` first.")
+                cookies = await ctx.cookies("https://www.facebook.com")
+                self.viewer_id = next((c["value"] for c in cookies if c["name"] == "c_user"), None)
+                if self.viewer_id:
+                    self.store.set_secret("viewer_id", self.viewer_id)  # local DB only; used to verify scrubbing
                 for i, url in enumerate(urls):
                     cap_day = self.p.get("max_profiles_per_day", 10)
                     if self.store.daily_count() >= cap_day:
@@ -213,6 +218,9 @@ class Crawler:
         raw = pdir / "raw"
         cap = GraphQLCapture(raw_dir=raw)
         cap.seq = max_seq(raw)
+        # the logged-in account is scrubbed from everything written to raw/
+        cap.scrub.update(self.viewer_id, self.store.get_secret("viewer_names") or [])
+        cap.on_viewer = lambda v: self.store.set_secret("viewer_names", sorted(set(v["names"]) | set(self.store.get_secret("viewer_names") or [])))
         cap.attach(page)
         try:
             await self.crawl_about(page, cap, key, base)
@@ -244,6 +252,36 @@ class Crawler:
         if cp.status == "complete":
             return
         cap.tag = "about"
+
+        # About pages also mount a reels "app section" (ProfileCometAppSectionFeed*),
+        # ~8.5 MB per page that duplicates the Reels tab. Don't let it be requested.
+        blocked = {"n": 0}
+
+        async def block_sections(route, request):
+            try:
+                name = parse_form(request.post_data).get("friendly_name") or ""
+                if "AppSectionFeed" in name:
+                    blocked["n"] += 1
+                    await route.abort()
+                    return
+                await route.continue_()
+            except Exception:
+                try:
+                    await route.continue_()
+                except Exception:
+                    pass
+
+        await page.route("**/api/graphql/**", block_sections)
+        try:
+            await self._about_pages(page, base)
+        finally:
+            await page.unroute("**/api/graphql/**", block_sections)
+        await cap.drain()
+        self.log(f"about: done ({blocked['n']} duplicate reels-section requests not sent)")
+        cp.status, cp.items_seen = "complete", 1
+        self.store.save_checkpoint(cp)
+
+    async def _about_pages(self, page, base: str) -> None:
         for sec in ABOUT_SECTIONS:
             # About data is all embedded in the page HTML. No scrolling: scrolling
             # only triggers extra app-section feeds (e.g. a reels shelf) we get
@@ -253,9 +291,6 @@ class Crawler:
             await page.goto(url, wait_until="domcontentloaded")
             await asyncio.sleep(_rand([3, 6]))  # still dwell like a reader
             await assert_safe(page)
-        await cap.drain()
-        cp.status, cp.items_seen = "complete", 1
-        self.store.save_checkpoint(cp)
 
     # ------------------------------------------------------------------ #
     # Tab loop
@@ -271,8 +306,7 @@ class Crawler:
         cap.tag = tab
         run = TabRun(idx=len(cap.items))
 
-        def on_doc(url: str, html: str) -> None:
-            results = [r for b in extract_script_json(html) for r in iter_bbox_results(b)]
+        def on_doc(url: str, results: list) -> None:
             ids = tab_item_ids(results, tab)
             new = self.store.add_seen(key, tab, ids)
             for r in results:

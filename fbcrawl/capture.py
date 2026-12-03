@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import parse_qs, parse_qsl, urlencode
 
+from .privacy import Scrubber, is_profile_query, profile_ssr_results, viewer_from_html
+
 XSSI_PREFIX = "for (;;);"
 _decoder = json.JSONDecoder()
 
@@ -222,12 +224,15 @@ class GraphQLCapture:
     """
     raw_dir: Path | None = None
     on_payload: Callable[[Captured], Any] | None = None
-    on_document: Callable[[str, str], Any] | None = None
+    on_document: Callable[[str, list], Any] | None = None   # (url, allowlisted SSR results)
+    on_viewer: Callable[[dict], Any] | None = None
     tag: str = ""
     seq: int = 0
     items: list[Captured] = field(default_factory=list)
-    documents: list[tuple[str, str]] = field(default_factory=list)  # (url, html)
+    documents: list[tuple[str, list]] = field(default_factory=list)  # (url, scrubbed SSR entries)
     last_response_ts: float = 0.0
+    skipped: int = 0                                   # non-profile queries dropped
+    scrub: Scrubber = field(default_factory=Scrubber)
     _tasks: set = field(default_factory=set)
 
     def attach(self, page) -> None:
@@ -247,27 +252,41 @@ class GraphQLCapture:
         try:
             if req.resource_type == "document" and "facebook.com" in response.url:
                 html = await response.text()
-                self.documents.append((response.url, html))
-                if self.raw_dir:
+                viewer = viewer_from_html(html)
+                if viewer:
+                    self.scrub.update(viewer["id"], viewer["names"])
+                    if self.on_viewer:
+                        self.on_viewer(viewer)
+                # Raw HTML is never written: it carries CSRF tokens and the account's
+                # own data. Keep only allowlisted, scrubbed embedded results.
+                ssr = self.scrub(profile_ssr_results(extract_script_json(html)))
+                self.documents.append((response.url, ssr))
+                if self.raw_dir and ssr:
                     d = self.raw_dir / (self.tag or "misc")
                     d.mkdir(parents=True, exist_ok=True)
                     self.seq += 1
-                    (d / f"{self.seq:04d}_document.html").write_text(html, encoding="utf-8")
+                    (d / f"{self.seq:04d}_SSR.json").write_text(
+                        json.dumps({"friendly_name": "SSR", "url": self.scrub.text(response.url), "results": ssr},
+                                   ensure_ascii=False), encoding="utf-8")
                 if self.on_document:
-                    r = self.on_document(response.url, html)
+                    r = self.on_document(response.url, [x["result"] for x in ssr])
                     if asyncio.iscoroutine(r):
                         await r
                 return
             if req.method != "POST" or "/api/graphql/" not in response.url:
                 return
+            form = parse_form(req.post_data)
+            loop = asyncio.get_running_loop()
+            self.last_response_ts = loop.time()  # any response counts as "network alive"
+            if not is_profile_query(form["friendly_name"]):
+                self.skipped += 1
+                return  # the account's own traffic: never parsed, never saved
             text = await response.text()
         except Exception:
             return  # body gone (navigation, redirect); nothing to keep
 
-        loop = asyncio.get_running_loop()
-        self.last_response_ts = loop.time()
-        form = parse_form(req.post_data)
-        payloads = split_json_stream(text)
+        payloads = self.scrub(split_json_stream(text))
+        variables = self.scrub(form["variables"])
         self.seq += 1
         raw_path = None
         if self.raw_dir:
@@ -279,9 +298,8 @@ class GraphQLCapture:
                     {
                         "friendly_name": form["friendly_name"],
                         "doc_id": form["doc_id"],
-                        "variables": form["variables"],
+                        "variables": variables,
                         "status": response.status,
-                        "url": response.url,
                         "payloads": payloads,
                     },
                     ensure_ascii=False,
@@ -293,7 +311,7 @@ class GraphQLCapture:
             url=response.url,
             friendly_name=form["friendly_name"],
             doc_id=form["doc_id"],
-            variables=form["variables"],
+            variables=variables,
             status=response.status,
             size=len(text),
             payloads=payloads,
